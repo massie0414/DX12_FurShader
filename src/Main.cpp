@@ -1,0 +1,270 @@
+#include "FurRenderer.h"
+
+#include <windowsx.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+
+using namespace DirectX;
+
+namespace
+{
+    struct App
+    {
+        std::unique_ptr<FurRenderer> renderer;
+
+        // 調整できるパラメーター
+        MeshType mesh = MeshType::Sphere;
+        float furLength = 0.30f;
+        int density = 90;
+        int shellCount = 64;
+        bool wind = true;
+        bool autoRotate = true;
+        float cameraDistance = 4.2f;
+
+        // マウス操作
+        bool dragging = false;
+        POINT lastMouse{};
+        XMFLOAT2 dragDelta{}; // 前フレームからの移動量 (ピクセル)
+
+        // 物体の回転と、それに遅れて追従する毛の動き
+        XMFLOAT4 orientation{ 0, 0, 0, 1 };
+        XMFLOAT3 angularVelocity{ 0, 0, 0 };
+        XMFLOAT3 furVelocity{ 0, 0, 0 };
+        XMFLOAT3 furAcceleration{ 0, 0, 0 };
+        float time = 0.0f;
+    };
+
+    void UpdateRotation(App& app, float dt)
+    {
+        // ドラッグ中はマウスに追従し、離すと自動回転の速度へなめらかに戻る
+        XMVECTOR target = XMVectorSet(0, app.autoRotate ? 0.4f : 0.0f, 0, 0);
+        float response = 2.0f;
+        if (app.dragging)
+        {
+            const float scale = 0.008f / dt;
+            target = XMVectorSet(-app.dragDelta.y * scale, -app.dragDelta.x * scale, 0, 0);
+            response = 25.0f;
+        }
+        app.dragDelta = {};
+
+        XMVECTOR velocity = XMLoadFloat3(&app.angularVelocity);
+        velocity = XMVectorLerp(velocity, target, 1.0f - std::exp(-response * dt));
+        XMStoreFloat3(&app.angularVelocity, velocity);
+
+        const float speed = XMVectorGetX(XMVector3Length(velocity));
+        if (speed > 1e-4f)
+        {
+            const XMVECTOR delta = XMQuaternionRotationAxis(velocity, speed * dt);
+            const XMVECTOR orientation = XMQuaternionMultiply(XMLoadFloat4(&app.orientation), delta);
+            XMStoreFloat4(&app.orientation, XMQuaternionNormalize(orientation));
+        }
+
+        // 減衰の弱いバネで追従させると、急に止めたとき毛が行き過ぎて揺れ戻る
+        constexpr float kStiffness = 90.0f;
+        constexpr float kDamping = 7.0f;
+        XMVECTOR furVelocity = XMLoadFloat3(&app.furVelocity);
+        XMVECTOR furAcceleration = XMLoadFloat3(&app.furAcceleration);
+        furAcceleration += ((velocity - furVelocity) * kStiffness - furAcceleration * kDamping) * dt;
+        furVelocity += furAcceleration * dt;
+        XMStoreFloat3(&app.furVelocity, furVelocity);
+        XMStoreFloat3(&app.furAcceleration, furAcceleration);
+    }
+
+    FurConstants BuildConstants(const App& app)
+    {
+        const XMVECTOR cameraPos = XMVector3Normalize(XMVectorSet(0.0f, 0.7f, -1.0f, 0.0f)) * app.cameraDistance;
+        const XMMATRIX view = XMMatrixLookAtLH(cameraPos, XMVectorZero(), XMVectorSet(0, 1, 0, 0));
+        const XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(45.0f), app.renderer->AspectRatio(), 0.1f, 50.0f);
+
+        FurConstants c{};
+        XMStoreFloat4x4(&c.world, XMMatrixRotationQuaternion(XMLoadFloat4(&app.orientation)));
+        XMStoreFloat4x4(&c.viewProj, view * proj);
+        XMStoreFloat3(&c.cameraPos, cameraPos);
+        c.time = app.time;
+        XMStoreFloat3(&c.lightDir, XMVector3Normalize(XMVectorSet(-0.55f, 0.75f, -0.6f, 0.0f)));
+        c.furLength = app.furLength;
+        c.gravity = { 0.0f, -0.35f, 0.0f };
+        c.density = float(app.density);
+        c.angularVelocity = app.furVelocity;
+        c.windStrength = app.wind ? 0.35f : 0.0f;
+        c.shellCount = uint32_t(app.shellCount);
+        return c;
+    }
+
+    void OnKeyDown(App& app, HWND window, WPARAM key)
+    {
+        switch (key)
+        {
+        case VK_ESCAPE: DestroyWindow(window); break;
+        case '1': app.mesh = MeshType::Sphere; break;
+        case '2': app.mesh = MeshType::Torus; break;
+        case 'W': app.wind = !app.wind; break;
+        case VK_SPACE: app.autoRotate = !app.autoRotate; break;
+        case VK_UP: app.furLength = std::min(app.furLength + 0.02f, 0.60f); break;
+        case VK_DOWN: app.furLength = std::max(app.furLength - 0.02f, 0.02f); break;
+        case VK_RIGHT: app.density = std::min(app.density + 5, 200); break;
+        case VK_LEFT: app.density = std::max(app.density - 5, 10); break;
+        case VK_PRIOR: app.shellCount = std::min(app.shellCount + 4, 128); break;
+        case VK_NEXT: app.shellCount = std::max(app.shellCount - 4, 4); break;
+        }
+    }
+
+    LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+    {
+        App* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!app)
+            return DefWindowProcW(window, message, wParam, lParam);
+
+        switch (message)
+        {
+        case WM_KEYDOWN:
+            OnKeyDown(*app, window, wParam);
+            return 0;
+        case WM_LBUTTONDOWN:
+            app->dragging = true;
+            app->lastMouse = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            SetCapture(window);
+            return 0;
+        case WM_MOUSEMOVE:
+            if (app->dragging)
+            {
+                const POINT mouse = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                app->dragDelta.x += float(mouse.x - app->lastMouse.x);
+                app->dragDelta.y += float(mouse.y - app->lastMouse.y);
+                app->lastMouse = mouse;
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            ReleaseCapture();
+            return 0;
+        case WM_CAPTURECHANGED:
+            app->dragging = false;
+            return 0;
+        case WM_MOUSEWHEEL:
+            app->cameraDistance = std::clamp(
+                app->cameraDistance - 0.3f * GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA, 2.2f, 12.0f);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+
+    std::wstring ShaderPath()
+    {
+        wchar_t exePath[MAX_PATH];
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        return std::filesystem::path(exePath).parent_path() / L"shaders" / L"Fur.hlsl";
+    }
+
+    void UpdateTitle(const App& app, HWND window, float fps)
+    {
+        wchar_t title[256];
+        swprintf_s(title, L"DX12 Fur Shader | %.0f fps | 長さ %.2f [↑↓] | 密度 %d [←→] | 層数 %d [PgUp/PgDn] | 風 %s [W]",
+                   fps, app.furLength, app.density, app.shellCount, app.wind ? L"ON" : L"OFF");
+        SetWindowTextW(window, title);
+    }
+
+    int Run(HINSTANCE instance, int showCommand)
+    {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        WNDCLASSEXW windowClass{ sizeof(windowClass) };
+        windowClass.lpfnWndProc = WindowProc;
+        windowClass.hInstance = instance;
+        windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        windowClass.lpszClassName = L"DX12FurShader";
+        RegisterClassExW(&windowClass);
+
+        RECT rect = { 0, 0, 1280, 720 };
+        AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+        const HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"DX12 Fur Shader", WS_OVERLAPPEDWINDOW,
+                                            CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top,
+                                            nullptr, nullptr, instance, nullptr);
+        if (!window)
+            throw std::runtime_error("CreateWindowEx failed");
+
+        App app;
+        XMStoreFloat4(&app.orientation, XMQuaternionRotationRollPitchYaw(-0.2f, 0.0f, 0.1f));
+        RECT client{};
+        GetClientRect(window, &client);
+        app.renderer = std::make_unique<FurRenderer>(window, client.right, client.bottom, ShaderPath());
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
+
+        // 例外で抜けたとき、残ったウィンドウが破棄済みの app を参照しないようにする
+        struct Detach
+        {
+            HWND window;
+            ~Detach() { SetWindowLongPtrW(window, GWLP_USERDATA, 0); }
+        } detach{ window };
+
+        ShowWindow(window, showCommand);
+
+        using Clock = std::chrono::steady_clock;
+        auto previous = Clock::now();
+        float titleTimer = 0.0f;
+        int titleFrames = 0;
+
+        for (;;)
+        {
+            MSG message;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+            {
+                if (message.message == WM_QUIT)
+                    return static_cast<int>(message.wParam);
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+
+            if (IsIconic(window))
+            {
+                WaitMessage(); // 最小化中は描画しない
+                previous = Clock::now();
+                continue;
+            }
+
+            GetClientRect(window, &client);
+            app.renderer->Resize(client.right, client.bottom);
+
+            const auto now = Clock::now();
+            const float elapsed = std::chrono::duration<float>(now - previous).count();
+            previous = now;
+
+            // 処理落ちしてもバネの計算が発散しないように上限を設ける
+            const float dt = std::clamp(elapsed, 0.0001f, 0.033f);
+            app.time += dt;
+            UpdateRotation(app, dt);
+            app.renderer->Render(app.mesh, BuildConstants(app));
+
+            titleTimer += elapsed;
+            ++titleFrames;
+            if (titleTimer >= 0.5f)
+            {
+                UpdateTitle(app, window, titleFrames / titleTimer);
+                titleTimer = 0.0f;
+                titleFrames = 0;
+            }
+        }
+    }
+}
+
+int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int showCommand)
+{
+    try
+    {
+        return Run(instance, showCommand);
+    }
+    catch (const std::exception& e)
+    {
+        MessageBoxA(nullptr, e.what(), "DX12 Fur Shader", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+}
