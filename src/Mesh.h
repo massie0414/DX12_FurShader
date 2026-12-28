@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GlbLoader.h"
+
 #include <DirectXMath.h>
 #include <cstdint>
 #include <vector>
@@ -8,7 +10,9 @@ struct Vertex
 {
     DirectX::XMFLOAT3 position;
     DirectX::XMFLOAT3 normal;
-    DirectX::XMFLOAT3 uv; // xy: 毛を植える格子の座標, z: 面の番号
+    DirectX::XMFLOAT2 uv;
+    DirectX::XMFLOAT3 comb; // 毛並みの向きと強さ (モデル空間)
+    float furLength;        // 全体の毛の長さに掛ける倍率。0 なら毛が生えない
 };
 
 struct MeshData
@@ -17,7 +21,7 @@ struct MeshData
     std::vector<uint32_t> indices;
 };
 
-// 極に毛が密集しないよう、立方体を膨らませて作る球
-MeshData CreateCubeSphere(float radius, uint32_t segments);
+// ローポリのキツネをなめらかに細分化し、部位ごとの毛の長さと毛並みを設定する
+MeshData CreateFox(const GlbModel& model);
 
 MeshData CreateTorus(float majorRadius, float minorRadius, uint32_t majorSegments, uint32_t minorSegments);

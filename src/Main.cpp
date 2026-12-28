@@ -1,5 +1,6 @@
 #include "FurRenderer.h"
 
+#include <objbase.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -20,13 +21,13 @@ namespace
         std::unique_ptr<FurRenderer> renderer;
 
         // 調整できるパラメーター
-        MeshType mesh = MeshType::Sphere;
+        MeshType mesh = MeshType::Fox;
         float furLength = 0.30f;
-        int density = 90;
+        int density = 60;
         int shellCount = 64;
         bool wind = true;
         bool autoRotate = true;
-        float cameraDistance = 4.2f;
+        float cameraDistance = 3.1f;
 
         // マウス操作
         bool dragging = false;
@@ -79,7 +80,12 @@ namespace
 
     FurConstants BuildConstants(const App& app)
     {
-        const XMVECTOR cameraPos = XMVector3Normalize(XMVectorSet(0.0f, 0.7f, -1.0f, 0.0f)) * app.cameraDistance;
+        const bool isFox = app.mesh == MeshType::Fox;
+
+        // トーラスは大きいので少し離れ、穴が見えるように高い位置から見下ろす
+        const float cameraDistance = app.cameraDistance * (isFox ? 1.0f : 1.4f);
+        const float cameraHeight = isFox ? 0.3f : 0.7f;
+        const XMVECTOR cameraPos = XMVector3Normalize(XMVectorSet(0.0f, cameraHeight, -1.0f, 0.0f)) * cameraDistance;
         const XMMATRIX view = XMMatrixLookAtLH(cameraPos, XMVectorZero(), XMVectorSet(0, 1, 0, 0));
         const XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(45.0f), app.renderer->AspectRatio(), 0.1f, 50.0f);
 
@@ -91,10 +97,11 @@ namespace
         XMStoreFloat3(&c.lightDir, XMVector3Normalize(XMVectorSet(-0.55f, 0.75f, -0.6f, 0.0f)));
         c.furLength = app.furLength;
         c.gravity = { 0.0f, -0.35f, 0.0f };
-        c.density = float(app.density);
+        c.density = float(app.density) * (isFox ? 2.0f : 1.0f); // 細い体に合わせて毛も細かくする
         c.angularVelocity = app.furVelocity;
         c.windStrength = app.wind ? 0.35f : 0.0f;
         c.shellCount = uint32_t(app.shellCount);
+        c.useTexture = isFox;
         return c;
     }
 
@@ -103,7 +110,7 @@ namespace
         switch (key)
         {
         case VK_ESCAPE: DestroyWindow(window); break;
-        case '1': app.mesh = MeshType::Sphere; break;
+        case '1': app.mesh = MeshType::Fox; break;
         case '2': app.mesh = MeshType::Torus; break;
         case 'W': app.wind = !app.wind; break;
         case VK_SPACE: app.autoRotate = !app.autoRotate; break;
@@ -149,7 +156,7 @@ namespace
             return 0;
         case WM_MOUSEWHEEL:
             app->cameraDistance = std::clamp(
-                app->cameraDistance - 0.3f * GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA, 2.2f, 12.0f);
+                app->cameraDistance - 0.3f * GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA, 1.6f, 12.0f);
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -158,11 +165,11 @@ namespace
         return DefWindowProcW(window, message, wParam, lParam);
     }
 
-    std::wstring ShaderPath()
+    std::filesystem::path ExeDirectory()
     {
         wchar_t exePath[MAX_PATH];
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        return std::filesystem::path(exePath).parent_path() / L"shaders" / L"Fur.hlsl";
+        return std::filesystem::path(exePath).parent_path();
     }
 
     void UpdateTitle(const App& app, HWND window, float fps)
@@ -193,10 +200,10 @@ namespace
             throw std::runtime_error("CreateWindowEx failed");
 
         App app;
-        XMStoreFloat4(&app.orientation, XMQuaternionRotationRollPitchYaw(-0.2f, 0.0f, 0.1f));
+        XMStoreFloat4(&app.orientation, XMQuaternionRotationRollPitchYaw(0.0f, 0.3f, 0.0f));
         RECT client{};
         GetClientRect(window, &client);
-        app.renderer = std::make_unique<FurRenderer>(window, client.right, client.bottom, ShaderPath());
+        app.renderer = std::make_unique<FurRenderer>(window, client.right, client.bottom, ExeDirectory());
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
 
         // 例外で抜けたとき、残ったウィンドウが破棄済みの app を参照しないようにする
@@ -258,6 +265,10 @@ namespace
 
 int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int showCommand)
 {
+    // GLB の JSON と画像の読み込みに使う。プロセス終了まで有効にしておく
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+        return 1;
+
     try
     {
         return Run(instance, showCommand);

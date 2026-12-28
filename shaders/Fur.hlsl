@@ -14,18 +14,24 @@ cbuffer FurConstants : register(b0)
     float3 LightDir;        // 表面から光源へ向かう方向 (正規化済み)
     float FurLength;
     float3 Gravity;
-    float Density;          // UV 1.0 あたりの毛の本数 (整数)
+    float Density;          // 長さ 1.0 あたりの毛の本数
     float3 AngularVelocity; // 遅れて追従する角速度。毛のなびきに使う
     float WindStrength;
     uint ShellCount;
-    float3 Padding;
+    uint UseTexture;        // 0 なら模様を計算で作る
+    float2 Padding;
 };
+
+Texture2D<float4> BaseColorTexture : register(t0);
+SamplerState LinearSampler : register(s0);
 
 struct VSInput
 {
     float3 position : POSITION;
     float3 normal : NORMAL;
-    float3 uv : TEXCOORD; // xy: 毛を植える格子の座標, z: 面の番号
+    float2 uv : TEXCOORD;
+    float3 comb : COMB;           // 毛並みの向きと強さ (モデル空間)
+    float furLength : FURLENGTH;  // FurLength に掛ける倍率
 };
 
 struct PSInput
@@ -34,9 +40,11 @@ struct PSInput
     float3 worldPos : WORLDPOS;
     float3 normal : NORMAL;
     float3 tangent : TANGENT; // 毛の伸びる向き
-    float3 uv : TEXCOORD0;
+    float3 rootPos : ROOTPOS; // 毛の生え際の位置 (モデル空間)。どの層でも同じ値になる
+    float2 uv : TEXCOORD0;
     float2 noise : TEXCOORD1; // x: 毛の長さのムラ, y: 毛色の模様
     float height : TEXCOORD2; // 0 = 根元, 1 = 毛先
+    float furLength : TEXCOORD3;
 };
 
 // ---------------------------------------------------------------- ノイズ
@@ -80,8 +88,8 @@ PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
     float3 normal = normalize(mul(input.normal, (float3x3)World));
 
     // --- 毛を曲げる力をまとめる ---
-    // 毛並みの乱れ: モデル空間のノイズなので物体と一緒に回る
-    float3 comb = (Noise3(input.position * 3.5) - 0.5) * 1.1;
+    // 毛並みとその乱れ: モデル空間で決めるので物体と一緒に回る
+    float3 comb = input.comb + (Noise3(input.position * 3.5) - 0.5) * 1.1;
     float3 force = mul(comb, (float3x3)World);
 
     force += Gravity;
@@ -95,19 +103,24 @@ PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
     // 慣性: 表面が動く向きと逆に毛が流れる
     force -= cross(AngularVelocity, basePos) * 0.22;
 
-    // 力が 1 以上になると毛が表面の内側へ折れ込むので制限する
-    float magnitude = length(force);
-    force *= min(1.0, 0.9 / max(magnitude, 1e-4));
+    // 毛が表面の内側へ折れ込まないよう、押し込む向きの力を制限する。
+    // 表面に沿う向きの力は、寝かせすぎない程度まで許す
+    float push = dot(force, normal);
+    float3 along = force - normal * push;
+    along *= min(1.0, 2.0 / max(length(along), 1e-4));
+    force = along + normal * clamp(push, -0.5, 0.5);
 
     // 根元は法線方向、毛先ほど力の方向へ曲がる
     float3 direction = normalize(normal + force * h);
 
     PSInput output;
-    output.worldPos = basePos + direction * (h * FurLength);
+    output.worldPos = basePos + direction * (h * FurLength * input.furLength);
     output.position = mul(float4(output.worldPos, 1.0), ViewProj);
     output.normal = normal;
     output.tangent = normalize(normal + force * (2.0 * h));
-    output.uv = float3(input.uv.xy * Density, input.uv.z);
+    output.rootPos = input.position;
+    output.uv = input.uv;
+    output.furLength = input.furLength;
     output.noise.x = Noise3(input.position * 4.0 + 17.0).x;
     output.noise.y = Noise3(input.position * 2.6 + 31.0).y;
     output.height = h;
@@ -116,31 +129,66 @@ PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
 
 // ---------------------------------------------------------------- ピクセルシェーダー
 
+struct Hair
+{
+    float distance; // 毛の中心までの距離 (格子の 1 マス = 1)
+    float3 random;  // 毛ごとに決まる乱数
+};
+
+// モデル空間に立体的な格子を置き、一番近い毛を探す。
+// UV を使わないので、どんなモデルでも密度がそろい、継ぎ目もできない。
+Hair FindHair(float3 p)
+{
+    // 平らな面が格子と平行になると縞が出るので、半端な角度に傾けておく
+    static const float3x3 tilt = {
+        0.4536, -0.6816, 0.5741,
+        0.8912, 0.3469, -0.2922,
+        0.0, 0.6442, 0.7648
+    };
+    p = mul(tilt, p) + 2048.0; // 負の座標も避ける
+
+    // 半マスずらした 2 つの格子を重ねて、隙間なく並べる (体心立方格子)
+    Hair hair;
+    hair.distance = 1e9;
+    hair.random = 0.0;
+    for (uint i = 0; i < 2; ++i)
+    {
+        float3 q = p + 0.5 * i;
+        float3 cell = floor(q);
+        float3 random = Hash3(uint3(cell) + i * 7919u);
+        float3 center = 0.5 + (random - 0.5) * 0.45;
+        float d = distance(q - cell, center);
+        if (d < hair.distance)
+        {
+            hair.distance = d;
+            hair.random = random;
+        }
+    }
+    return hair;
+}
+
 float4 PSMain(PSInput input) : SV_TARGET
 {
     float h = input.height;
 
-    // 格子の 1 マスに 1 本ずつ毛を植える
-    float2 cell = floor(input.uv.xy);
-    float2 local = input.uv.xy - cell;
-    float3 random = Hash3(uint3(uint2(cell), uint(input.uv.z + 0.5)));
+    float3 gridPos = input.rootPos * Density;
+    Hair hair = FindHair(gridPos);
+    float3 random = hair.random;
+
+    // 毛のない部分 (目や鼻) は 1、毛のある部分は 0
+    float bare = 1.0 - smoothstep(0.0, 0.03, input.furLength);
 
     // 毛ごとの長さ。h がこれを超えた層には断面が存在しない
     float hairLength = lerp(0.55, 1.0, random.z) * lerp(0.6, 1.0, input.noise.x);
 
     // 断面の半径: 毛先に向かって細くする
-    const float rootRadius = 0.42;
+    const float rootRadius = 0.46;
     float taper = 1.0 - h / hairLength;
     float radius = rootRadius * sqrt(saturate(taper));
 
-    // 毛の中心はマスからはみ出さない範囲でランダムにずらす
-    float2 center = 0.5 + (random.xy - 0.5) * 0.5;
-    float distanceToHair = length(local - center);
-
     // 1 ピクセル幅で縁をぼかし、Alpha to Coverage で MSAA のサンプルに割り振る
-    float2 pixel = fwidth(input.uv.xy);
-    float pixelWidth = max(max(pixel.x, pixel.y), 1e-4);
-    float alpha = saturate((radius - distanceToHair) / pixelWidth + 0.5);
+    float pixelWidth = max(max(length(ddx(gridPos)), length(ddy(gridPos))), 1e-4);
+    float alpha = saturate((radius - hair.distance) / pixelWidth + 0.5);
     alpha *= taper > 0.0;
 
     // 一番内側の層は地肌として隙間なく塗る
@@ -153,7 +201,12 @@ float4 PSMain(PSInput input) : SV_TARGET
     float patches = smoothstep(0.47, 0.55, input.noise.y + (random.x - 0.5) * 0.06);
     float3 rootColor = lerp(float3(0.20, 0.065, 0.018), float3(0.42, 0.27, 0.15), patches);
     float3 tipColor = lerp(float3(0.85, 0.36, 0.09), float3(0.95, 0.86, 0.70), patches);
-    float along = saturate(h / hairLength);
+    if (UseTexture)
+    {
+        tipColor = BaseColorTexture.Sample(LinearSampler, input.uv).rgb;
+        rootColor = tipColor * 0.45;
+    }
+    float along = max(saturate(h / hairLength), bare);
     float3 albedo = lerp(rootColor, tipColor, along) * lerp(0.75, 1.15, random.y);
 
     // --- ライティング (Kajiya-Kay) ---
@@ -170,7 +223,7 @@ float4 PSMain(PSInput input) : SV_TARGET
     float specular = pow(sqrt(saturate(1.0 - TdotH * TdotH)), 48.0);
 
     // 根元ほど周りの毛に光を遮られて暗い
-    float occlusion = lerp(0.12, 1.0, pow(h, 0.9));
+    float occlusion = max(lerp(0.12, 1.0, pow(h, 0.9)), bare);
 
     // 逆光で輪郭の毛先が透ける感じ
     float rim = pow(1.0 - saturate(dot(N, V)), 3.0) * h;
@@ -181,6 +234,7 @@ float4 PSMain(PSInput input) : SV_TARGET
     float3 color = albedo * (ambient + sun * wrap * diffuse);
     color += sun * specular * wrap * 0.10 * along;
     color += albedo * rim * 0.6;
+    color += sun * pow(saturate(dot(N, H)), 80.0) * bare; // 目と鼻のつや
     color *= occlusion;
 
     // トーンマップとガンマ補正

@@ -8,7 +8,8 @@
 
 #include <array>
 #include <cstdint>
-#include <string>
+#include <filesystem>
+#include <vector>
 
 // shaders/Fur.hlsl の cbuffer FurConstants と並びを一致させること
 struct FurConstants
@@ -24,16 +25,18 @@ struct FurConstants
     DirectX::XMFLOAT3 angularVelocity;
     float windStrength;
     uint32_t shellCount;
-    float padding[3];
+    uint32_t useTexture;
+    float padding[2];
 };
 static_assert(sizeof(FurConstants) == 208);
 
-enum class MeshType { Sphere, Torus, Count };
+enum class MeshType { Fox, Torus, Count };
 
 class FurRenderer
 {
 public:
-    FurRenderer(HWND window, uint32_t width, uint32_t height, const std::wstring& shaderPath);
+    // resourceDir: shaders と assets フォルダーがある場所
+    FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& resourceDir);
     ~FurRenderer();
 
     FurRenderer(const FurRenderer&) = delete;
@@ -75,8 +78,13 @@ private:
     void CreateSwapChain(HWND window);
     void CreateFrameResources();
     void CreateSizeDependentResources();
-    void CreatePipeline(const std::wstring& shaderPath);
-    void CreateMeshes();
+    void CreatePipeline(const std::filesystem::path& shaderPath);
+    void LoadAssets(const std::filesystem::path& resourceDir);
+
+    // コピー命令をコマンドリストに積む。staging は GPU の処理が終わるまで保持すること
+    using StagingBuffers = std::vector<ComPtr<ID3D12Resource>>;
+    ComPtr<ID3D12Resource> UploadBuffer(const void* data, uint64_t size, D3D12_RESOURCE_STATES finalState, StagingBuffers& staging);
+    ComPtr<ID3D12Resource> UploadTexture(const Image& image, StagingBuffers& staging);
 
     ComPtr<ID3D12Resource> CreateBuffer(uint64_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state);
     void WaitForFence(uint64_t value);
@@ -107,4 +115,6 @@ private:
     ComPtr<ID3D12PipelineState> m_pipeline;
 
     std::array<GpuMesh, size_t(MeshType::Count)> m_meshes;
+    ComPtr<ID3D12DescriptorHeap> m_srvHeap;
+    ComPtr<ID3D12Resource> m_baseColorTexture;
 };

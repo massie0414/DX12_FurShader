@@ -55,17 +55,22 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\FurRenderer.cpp" />
+    <ClCompile Include="src\GlbLoader.cpp" />
     <ClCompile Include="src\Main.cpp" />
     <ClCompile Include="src\Mesh.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\FurRenderer.h" />
+    <ClInclude Include="src\GlbLoader.h" />
     <ClInclude Include="src\Mesh.h" />
   </ItemGroup>
   <ItemGroup>
     <!-- シェーダーは実行時にコンパイルするので、exe の隣へコピーするだけ -->
     <CopyFileToFolders Include="shaders\Fur.hlsl">
       <DestinationFolders>$(OutDir)shaders</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\Fox\Fox.glb">
+      <DestinationFolders>$(OutDir)assets\Fox</DestinationFolders>
     </CopyFileToFolders>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

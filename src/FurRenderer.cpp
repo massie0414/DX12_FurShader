@@ -38,7 +38,7 @@ namespace
         return barrier;
     }
 
-    ComPtr<ID3DBlob> CompileShader(const std::wstring& path, const char* entryPoint, const char* target)
+    ComPtr<ID3DBlob> CompileShader(const std::filesystem::path& path, const char* entryPoint, const char* target)
     {
         // DirectXMath の行列 (行優先) を転置せずに渡せるようにする
         UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_PACK_MATRIX_ROW_MAJOR;
@@ -56,15 +56,15 @@ namespace
     }
 }
 
-FurRenderer::FurRenderer(HWND window, uint32_t width, uint32_t height, const std::wstring& shaderPath)
+FurRenderer::FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& resourceDir)
     : m_width(width), m_height(height)
 {
     CreateDevice();
     CreateSwapChain(window);
     CreateFrameResources();
     CreateSizeDependentResources();
-    CreatePipeline(shaderPath);
-    CreateMeshes();
+    CreatePipeline(resourceDir / L"shaders" / L"Fur.hlsl");
+    LoadAssets(resourceDir);
 }
 
 FurRenderer::~FurRenderer()
@@ -209,16 +209,33 @@ void FurRenderer::CreateSizeDependentResources()
     m_device->CreateDepthStencilView(m_msaaDepth.Get(), nullptr, m_dsvHeap->GetCPUDescriptorHandleForHeapStart());
 }
 
-void FurRenderer::CreatePipeline(const std::wstring& shaderPath)
+void FurRenderer::CreatePipeline(const std::filesystem::path& shaderPath)
 {
-    // ルートシグネチャ: 定数バッファ (b0) を 1 つだけ使う
-    D3D12_ROOT_PARAMETER parameter{};
-    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    // ルートシグネチャ: 定数バッファ (b0) とテクスチャ (t0)、固定のサンプラー (s0)
+    D3D12_DESCRIPTOR_RANGE textureRange{};
+    textureRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    textureRange.NumDescriptors = 1;
+
+    D3D12_ROOT_PARAMETER parameters[2]{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[1].DescriptorTable = { 1, &textureRange };
+    parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_ROOT_SIGNATURE_DESC rootDesc{};
-    rootDesc.NumParameters = 1;
-    rootDesc.pParameters = &parameter;
+    rootDesc.NumParameters = static_cast<UINT>(std::size(parameters));
+    rootDesc.pParameters = parameters;
+    rootDesc.NumStaticSamplers = 1;
+    rootDesc.pStaticSamplers = &sampler;
     rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
     ComPtr<ID3DBlob> signature;
@@ -234,7 +251,9 @@ void FurRenderer::CreatePipeline(const std::wstring& shaderPath)
     const D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, uv), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, uv), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COMB", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, comb), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "FURLENGTH", 0, DXGI_FORMAT_R32_FLOAT, 0, offsetof(Vertex, furLength), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
     };
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
@@ -265,10 +284,11 @@ void FurRenderer::CreatePipeline(const std::wstring& shaderPath)
     ThrowIfFailed(m_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&m_pipeline)), "CreateGraphicsPipelineState");
 }
 
-void FurRenderer::CreateMeshes()
+void FurRenderer::LoadAssets(const std::filesystem::path& resourceDir)
 {
+    const GlbModel fox = LoadGlb(resourceDir / L"assets" / L"Fox" / L"Fox.glb");
     const MeshData meshes[] = {
-        CreateCubeSphere(1.0f, 48),
+        CreateFox(fox),
         CreateTorus(1.05f, 0.30f, 160, 56),
     };
     static_assert(std::size(meshes) == size_t(MeshType::Count));
@@ -277,25 +297,7 @@ void FurRenderer::CreateMeshes()
     ThrowIfFailed(allocator->Reset(), "Reset(allocator)");
     ThrowIfFailed(m_commandList->Reset(allocator, nullptr), "Reset(commandList)");
 
-    // アップロードヒープ経由で GPU 専用メモリへコピーする
-    std::vector<ComPtr<ID3D12Resource>> stagingBuffers; // コピー完了まで保持
-    auto upload = [&](const void* data, uint64_t size, D3D12_RESOURCE_STATES finalState) {
-        ComPtr<ID3D12Resource> staging = CreateBuffer(size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{};
-        ThrowIfFailed(staging->Map(0, &noRead, &mapped), "Map");
-        std::memcpy(mapped, data, size);
-        staging->Unmap(0, nullptr);
-
-        // バッファは COMMON から COPY_DEST へ暗黙に遷移する
-        ComPtr<ID3D12Resource> buffer = CreateBuffer(size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-        m_commandList->CopyBufferRegion(buffer.Get(), 0, staging.Get(), 0, size);
-        const D3D12_RESOURCE_BARRIER barrier = Transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, finalState);
-        m_commandList->ResourceBarrier(1, &barrier);
-        stagingBuffers.push_back(staging);
-        return buffer;
-    };
-
+    StagingBuffers staging;
     for (size_t i = 0; i < m_meshes.size(); ++i)
     {
         const MeshData& source = meshes[i];
@@ -303,17 +305,92 @@ void FurRenderer::CreateMeshes()
         const UINT indexSize = static_cast<UINT>(source.indices.size() * sizeof(uint32_t));
 
         GpuMesh& mesh = m_meshes[i];
-        mesh.vertexBuffer = upload(source.vertices.data(), vertexSize, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-        mesh.indexBuffer = upload(source.indices.data(), indexSize, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        mesh.vertexBuffer = UploadBuffer(source.vertices.data(), vertexSize, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, staging);
+        mesh.indexBuffer = UploadBuffer(source.indices.data(), indexSize, D3D12_RESOURCE_STATE_INDEX_BUFFER, staging);
         mesh.vertexView = { mesh.vertexBuffer->GetGPUVirtualAddress(), vertexSize, sizeof(Vertex) };
         mesh.indexView = { mesh.indexBuffer->GetGPUVirtualAddress(), indexSize, DXGI_FORMAT_R32_UINT };
         mesh.indexCount = static_cast<uint32_t>(source.indices.size());
     }
+    m_baseColorTexture = UploadTexture(DecodeImage(fox.baseColorImage), staging);
 
     ThrowIfFailed(m_commandList->Close(), "Close");
     ID3D12CommandList* lists[] = { m_commandList.Get() };
     m_queue->ExecuteCommandLists(1, lists);
     WaitForGpu();
+
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.NumDescriptors = 1;
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ThrowIfFailed(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_srvHeap)), "CreateDescriptorHeap(SRV)");
+    m_device->CreateShaderResourceView(m_baseColorTexture.Get(), nullptr, m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+}
+
+ComPtr<ID3D12Resource> FurRenderer::UploadBuffer(const void* data, uint64_t size, D3D12_RESOURCE_STATES finalState,
+                                                 StagingBuffers& staging)
+{
+    ComPtr<ID3D12Resource> source = CreateBuffer(size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{};
+    ThrowIfFailed(source->Map(0, &noRead, &mapped), "Map");
+    std::memcpy(mapped, data, size);
+    source->Unmap(0, nullptr);
+
+    // バッファは COMMON から COPY_DEST へ暗黙に遷移する
+    ComPtr<ID3D12Resource> buffer = CreateBuffer(size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+    m_commandList->CopyBufferRegion(buffer.Get(), 0, source.Get(), 0, size);
+    const D3D12_RESOURCE_BARRIER barrier = Transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, finalState);
+    m_commandList->ResourceBarrier(1, &barrier);
+    staging.push_back(source);
+    return buffer;
+}
+
+ComPtr<ID3D12Resource> FurRenderer::UploadTexture(const Image& image, StagingBuffers& staging)
+{
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = image.width;
+    desc.Height = image.height;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1; // 塗り分けだけの単純な絵なので、ミップマップは省く
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    desc.SampleDesc.Count = 1;
+
+    ComPtr<ID3D12Resource> texture;
+    ThrowIfFailed(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&texture)), "CreateCommittedResource(texture)");
+
+    // テクスチャのコピー元は 1 行ごとに 256 バイト境界へ揃える必要がある
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 size = 0;
+    m_device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &size);
+
+    ComPtr<ID3D12Resource> source = CreateBuffer(size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    uint8_t* mapped = nullptr;
+    const D3D12_RANGE noRead{};
+    ThrowIfFailed(source->Map(0, &noRead, reinterpret_cast<void**>(&mapped)), "Map");
+    const size_t rowSize = size_t(image.width) * 4;
+    for (size_t y = 0; y < image.height; ++y)
+        std::memcpy(mapped + y * footprint.Footprint.RowPitch, image.pixels.data() + y * rowSize, rowSize);
+    source->Unmap(0, nullptr);
+
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    from.pResource = source.Get();
+    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION to{};
+    to.pResource = texture.Get();
+    to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    m_commandList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+
+    const D3D12_RESOURCE_BARRIER barrier =
+        Transition(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m_commandList->ResourceBarrier(1, &barrier);
+    staging.push_back(source);
+    return texture;
 }
 
 ComPtr<ID3D12Resource> FurRenderer::CreateBuffer(uint64_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state)
@@ -381,6 +458,9 @@ void FurRenderer::Render(MeshType meshType, const FurConstants& constants)
 
     m_commandList->SetGraphicsRootSignature(m_rootSignature.Get());
     m_commandList->SetGraphicsRootConstantBufferView(0, frame.constantBuffer->GetGPUVirtualAddress());
+    ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get() };
+    m_commandList->SetDescriptorHeaps(1, heaps);
+    m_commandList->SetGraphicsRootDescriptorTable(1, m_srvHeap->GetGPUDescriptorHandleForHeapStart());
 
     const GpuMesh& mesh = m_meshes[size_t(meshType)];
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
