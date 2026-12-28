@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <utility>
 #include <stdexcept>
 #include <string_view>
 
@@ -38,6 +39,10 @@ namespace
     // ------------------------------------------------------------ キツネ
 
     // 以下の座標は、元データの Z を反転した左手系 (頭が -Z、尾が +Z、足元が Y = 0、全長約 155)
+
+    // 原点を中心に、全長が約 2.6 になるように縮める
+    constexpr float kFoxScale = 2.6f / 155.0f;
+    constexpr XMFLOAT3 kFoxCenter = { 0.0f, 38.0f, 10.0f };
 
     struct FurStyle
     {
@@ -89,10 +94,35 @@ namespace
             comb += XMLoadFloat3(&style.comb) * weights[i];
         }
         XMStoreFloat3(&v.comb, comb);
+        for (int i = 0; i < 4; ++i)
+            v.joints[i] = static_cast<uint8_t>(model.joints[index][i]);
+        v.weights = w;
 
         // 鼻先には生やさない
         v.furLength *= std::clamp((v.position.z + 66.0f) / 5.0f, 0.0f, 1.0f);
         return v;
+    }
+
+    // 3 頂点のウェイトを混ぜ、影響の大きい 4 本に絞る
+    void InterpolateWeights(const Vertex (&corner)[3], const float (&bary)[3], Vertex& out)
+    {
+        std::map<uint8_t, float> sums;
+        for (int i = 0; i < 3; ++i)
+        {
+            const float weights[4] = { corner[i].weights.x, corner[i].weights.y, corner[i].weights.z, corner[i].weights.w };
+            for (int j = 0; j < 4; ++j)
+                if (weights[j] * bary[i] > 0.0f)
+                    sums[corner[i].joints[j]] += weights[j] * bary[i];
+        }
+
+        std::vector<std::pair<uint8_t, float>> sorted(sums.begin(), sums.end());
+        std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        sorted.resize(4);
+
+        const float total = sorted[0].second + sorted[1].second + sorted[2].second + sorted[3].second;
+        for (int i = 0; i < 4; ++i)
+            out.joints[i] = sorted[i].first;
+        out.weights = { sorted[0].second / total, sorted[1].second / total, sorted[2].second / total, sorted[3].second / total };
     }
 
     // Phong Tessellation: 各頂点の接平面へ投影した点を混ぜて、平らな三角形に丸みをつける
@@ -128,6 +158,7 @@ namespace
         XMStoreFloat2(&v.uv, uv);
         XMStoreFloat3(&v.comb, comb);
         v.furLength = furLength;
+        InterpolateWeights(corner, bary, v);
         return v;
     }
 
@@ -193,6 +224,8 @@ namespace
             XMStoreFloat3(&v.position, center + normal * kRadius);
             XMStoreFloat3(&v.normal, normal);
             v.uv = kDarkUv;
+            v.joints = surface.joints; // 顔と一緒に動かす
+            v.weights = surface.weights;
             return v;
         });
     }
@@ -234,12 +267,16 @@ MeshData CreateFox(const GlbModel& model)
     AppendEye(mesh, FindVertexAtUv(corners, { 556.0f / 1024.0f, 515.0f / 1024.0f }));
     AppendEye(mesh, FindVertexAtUv(corners, { 102.0f / 1024.0f, 808.0f / 1024.0f }));
 
-    // 原点を中心に、全長が約 2.6 になるように縮める
-    constexpr float kScale = 2.6f / 155.0f;
-    const XMVECTOR center = XMVectorSet(0.0f, 38.0f, 10.0f, 0.0f);
     for (Vertex& v : mesh.vertices)
-        XMStoreFloat3(&v.position, (XMLoadFloat3(&v.position) - center) * kScale);
+        XMStoreFloat3(&v.position, (XMLoadFloat3(&v.position) - XMLoadFloat3(&kFoxCenter)) * kFoxScale);
     return mesh;
+}
+
+XMMATRIX FoxSourceToMesh()
+{
+    return XMMatrixScaling(1.0f, 1.0f, -1.0f)
+         * XMMatrixTranslation(-kFoxCenter.x, -kFoxCenter.y, -kFoxCenter.z)
+         * XMMatrixScaling(kFoxScale, kFoxScale, kFoxScale);
 }
 
 MeshData CreateTorus(float majorRadius, float minorRadius, uint32_t majorSegments, uint32_t minorSegments)
@@ -258,6 +295,7 @@ MeshData CreateTorus(float majorRadius, float minorRadius, uint32_t majorSegment
         };
         v.uv = { s, t };
         v.furLength = 1.0f;
+        v.weights = { 1.0f, 0.0f, 0.0f, 0.0f };
         return v;
     });
     return mesh;

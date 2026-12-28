@@ -56,15 +56,16 @@ namespace
     }
 }
 
-FurRenderer::FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& resourceDir)
+FurRenderer::FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& shaderPath,
+                         const GlbModel& fox)
     : m_width(width), m_height(height)
 {
     CreateDevice();
     CreateSwapChain(window);
     CreateFrameResources();
     CreateSizeDependentResources();
-    CreatePipeline(resourceDir / L"shaders" / L"Fur.hlsl");
-    LoadAssets(resourceDir);
+    CreatePipeline(shaderPath);
+    CreateAssets(fox);
 }
 
 FurRenderer::~FurRenderer()
@@ -254,6 +255,8 @@ void FurRenderer::CreatePipeline(const std::filesystem::path& shaderPath)
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, uv), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COMB", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, comb), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "FURLENGTH", 0, DXGI_FORMAT_R32_FLOAT, 0, offsetof(Vertex, furLength), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "JOINTS", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, offsetof(Vertex, joints), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "WEIGHTS", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, weights), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
     };
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
@@ -284,9 +287,8 @@ void FurRenderer::CreatePipeline(const std::filesystem::path& shaderPath)
     ThrowIfFailed(m_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&m_pipeline)), "CreateGraphicsPipelineState");
 }
 
-void FurRenderer::LoadAssets(const std::filesystem::path& resourceDir)
+void FurRenderer::CreateAssets(const GlbModel& fox)
 {
-    const GlbModel fox = LoadGlb(resourceDir / L"assets" / L"Fox" / L"Fox.glb");
     const MeshData meshes[] = {
         CreateFox(fox),
         CreateTorus(1.05f, 0.30f, 160, 56),

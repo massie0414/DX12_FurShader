@@ -6,6 +6,7 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -67,6 +68,96 @@ namespace
         return result;
     }
 
+    Skeleton ReadSkeleton(const JsonObject& root, const std::vector<uint8_t>& bin)
+    {
+        const auto readFloats = [](const JsonObject& node, const wchar_t* name, float* out, uint32_t count) {
+            if (!node.HasKey(name))
+                return;
+            const JsonArray values = node.GetNamedArray(name);
+            for (uint32_t i = 0; i < count; ++i)
+                out[i] = static_cast<float>(values.GetNumberAt(i));
+        };
+
+        const JsonArray nodes = root.GetNamedArray(L"nodes");
+        Skeleton skeleton;
+        skeleton.nodes.resize(nodes.Size());
+        for (uint32_t i = 0; i < nodes.Size(); ++i)
+        {
+            const JsonObject node = nodes.GetObjectAt(i);
+            Pose& pose = skeleton.nodes[i].restPose;
+            readFloats(node, L"translation", &pose.translation.x, 3);
+            readFloats(node, L"rotation", &pose.rotation.x, 4);
+            readFloats(node, L"scale", &pose.scale.x, 3);
+            if (!node.HasKey(L"children"))
+                continue;
+            for (const auto& child : node.GetNamedArray(L"children"))
+            {
+                const uint32_t index = static_cast<uint32_t>(child.GetNumber());
+                if (index <= i || index >= nodes.Size())
+                    throw std::runtime_error("GLB: unsupported node order");
+                skeleton.nodes[index].parent = static_cast<int>(i);
+            }
+        }
+
+        const JsonObject skin = root.GetNamedArray(L"skins").GetObjectAt(0);
+        for (const auto& joint : skin.GetNamedArray(L"joints"))
+        {
+            const uint32_t index = static_cast<uint32_t>(joint.GetNumber());
+            if (index >= nodes.Size())
+                throw std::runtime_error("GLB: joint node is out of range");
+            skeleton.jointNodes.push_back(static_cast<int>(index));
+        }
+        // glTF の列優先・列ベクトルの行列は、DirectXMath の行優先・行ベクトルの行列とメモリ上の並びが同じ
+        skeleton.inverseBindMatrices =
+            ReadAccessor<XMFLOAT4X4>(root, bin, GetUint(skin, L"inverseBindMatrices"), kFloat, L"MAT4");
+        if (skeleton.inverseBindMatrices.size() != skeleton.jointNodes.size())
+            throw std::runtime_error("GLB: joint counts do not match");
+        return skeleton;
+    }
+
+    std::vector<AnimationClip> ReadAnimations(const JsonObject& root, const std::vector<uint8_t>& bin, size_t nodeCount)
+    {
+        std::vector<AnimationClip> clips;
+        for (const auto& item : root.GetNamedArray(L"animations"))
+        {
+            const JsonObject animation = item.GetObject();
+            const JsonArray samplers = animation.GetNamedArray(L"samplers");
+            AnimationClip clip;
+            clip.name = winrt::to_string(animation.GetNamedString(L"name", L""));
+
+            for (const auto& channelItem : animation.GetNamedArray(L"channels"))
+            {
+                const JsonObject target = channelItem.GetObject().GetNamedObject(L"target");
+                const JsonObject sampler = samplers.GetObjectAt(GetUint(channelItem.GetObject(), L"sampler"));
+                const winrt::hstring path = target.GetNamedString(L"path");
+                if (sampler.GetNamedString(L"interpolation", L"LINEAR") != L"LINEAR"
+                    || (path != L"rotation" && path != L"translation") || GetUint(target, L"node") >= nodeCount)
+                    throw std::runtime_error("GLB: unsupported animation channel");
+
+                AnimationClip::Channel channel;
+                channel.node = static_cast<int>(GetUint(target, L"node"));
+                channel.times = ReadAccessor<float>(root, bin, GetUint(sampler, L"input"), kFloat, L"SCALAR");
+                if (path == L"rotation")
+                {
+                    channel.path = AnimationClip::Path::Rotation;
+                    channel.values = ReadAccessor<XMFLOAT4>(root, bin, GetUint(sampler, L"output"), kFloat, L"VEC4");
+                }
+                else
+                {
+                    channel.path = AnimationClip::Path::Translation;
+                    for (const XMFLOAT3& v : ReadAccessor<XMFLOAT3>(root, bin, GetUint(sampler, L"output"), kFloat, L"VEC3"))
+                        channel.values.push_back({ v.x, v.y, v.z, 0.0f });
+                }
+                if (channel.times.size() != channel.values.size())
+                    throw std::runtime_error("GLB: animation key counts do not match");
+                clip.duration = std::max(clip.duration, channel.times.back());
+                clip.channels.push_back(std::move(channel));
+            }
+            clips.push_back(std::move(clip));
+        }
+        return clips;
+    }
+
     GlbModel Parse(const std::vector<uint8_t>& file)
     {
         if (ReadU32(file, 0) != kGlbMagic || ReadU32(file, 4) != 2)
@@ -107,10 +198,11 @@ namespace
         if (count % 3 != 0 || model.uvs.size() != count || model.joints.size() != count || model.weights.size() != count)
             throw std::runtime_error("GLB: vertex counts do not match");
 
-        const JsonArray nodes = root.GetNamedArray(L"nodes");
-        for (const auto& joint : root.GetNamedArray(L"skins").GetObjectAt(0).GetNamedArray(L"joints"))
+        model.skeleton = ReadSkeleton(root, bin);
+        model.animations = ReadAnimations(root, bin, model.skeleton.nodes.size());
+        for (const int nodeIndex : model.skeleton.jointNodes)
         {
-            const JsonObject node = nodes.GetObjectAt(static_cast<uint32_t>(joint.GetNumber()));
+            const JsonObject node = root.GetNamedArray(L"nodes").GetObjectAt(static_cast<uint32_t>(nodeIndex));
             model.jointNames.push_back(winrt::to_string(node.GetNamedString(L"name", L"")));
         }
         for (const auto& joints : model.joints)

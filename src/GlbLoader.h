@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Animation.h"
+
 #include <DirectXMath.h>
 #include <array>
 #include <cstdint>
@@ -15,6 +17,8 @@ struct GlbModel
     std::vector<std::array<uint16_t, 4>> joints;
     std::vector<DirectX::XMFLOAT4> weights;
     std::vector<std::string> jointNames;
+    Skeleton skeleton;
+    std::vector<AnimationClip> animations;
     std::vector<uint8_t> baseColorImage; // PNG などのファイルそのもの
 };
 

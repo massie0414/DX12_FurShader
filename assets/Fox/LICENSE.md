@@ -8,4 +8,4 @@
 | リグとアニメーション | tomkranis | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/legalcode) |
 | glTF への変換 | @AsoboStudio、@scurest | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/legalcode) |
 
-このサンプルは、読み込んだ後にプログラム内でポリゴンの細分化、毛の設定、目の追加を行っています。アニメーションは使っていません。
+このサンプルは、読み込んだ後にプログラム内でポリゴンの細分化、毛の設定、目の追加を行っています。アニメーションは `Walk` だけを使っています。

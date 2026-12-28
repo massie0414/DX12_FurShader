@@ -4,6 +4,8 @@
 // 各層で「毛の断面」だけを残してほかを捨てることで、毛が生えているように見せる。
 // 層はインスタンシングで描くので、SV_InstanceID がそのまま層番号になる。
 
+static const uint MaxJoints = 32;
+
 // C++ 側の FurConstants (FurRenderer.h) と並びを一致させること
 cbuffer FurConstants : register(b0)
 {
@@ -20,6 +22,7 @@ cbuffer FurConstants : register(b0)
     uint ShellCount;
     uint UseTexture;        // 0 なら模様を計算で作る
     float2 Padding;
+    float4x4 Joints[MaxJoints]; // 静止形状から現在の姿勢へ動かす行列
 };
 
 Texture2D<float4> BaseColorTexture : register(t0);
@@ -32,6 +35,8 @@ struct VSInput
     float2 uv : TEXCOORD;
     float3 comb : COMB;           // 毛並みの向きと強さ (モデル空間)
     float furLength : FURLENGTH;  // FurLength に掛ける倍率
+    uint4 joints : JOINTS;
+    float4 weights : WEIGHTS;
 };
 
 struct PSInput
@@ -40,7 +45,7 @@ struct PSInput
     float3 worldPos : WORLDPOS;
     float3 normal : NORMAL;
     float3 tangent : TANGENT; // 毛の伸びる向き
-    float3 rootPos : ROOTPOS; // 毛の生え際の位置 (モデル空間)。どの層でも同じ値になる
+    float3 rootPos : ROOTPOS; // 毛の生え際の位置 (静止形状での座標)。どの層でも、体が動いても変わらない
     float2 uv : TEXCOORD0;
     float2 noise : TEXCOORD1; // x: 毛の長さのムラ, y: 毛色の模様
     float height : TEXCOORD2; // 0 = 根元, 1 = 毛先
@@ -84,13 +89,20 @@ PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
 {
     float h = shell / float(ShellCount - 1);
 
-    float3 basePos = mul(float4(input.position, 1.0), World).xyz;
-    float3 normal = normalize(mul(input.normal, (float3x3)World));
+    // スキニング: 骨の動きと物体の回転を 1 つの行列にまとめる
+    float4x4 skin = Joints[input.joints.x] * input.weights.x
+                  + Joints[input.joints.y] * input.weights.y
+                  + Joints[input.joints.z] * input.weights.z
+                  + Joints[input.joints.w] * input.weights.w;
+    float4x4 toWorld = mul(skin, World);
+
+    float3 basePos = mul(float4(input.position, 1.0), toWorld).xyz;
+    float3 normal = normalize(mul(input.normal, (float3x3)toWorld));
 
     // --- 毛を曲げる力をまとめる ---
-    // 毛並みとその乱れ: モデル空間で決めるので物体と一緒に回る
+    // 毛並みとその乱れ: 静止形状で決めて、骨や物体と一緒に回す
     float3 comb = input.comb + (Noise3(input.position * 3.5) - 0.5) * 1.1;
-    float3 force = mul(comb, (float3x3)World);
+    float3 force = mul(comb, (float3x3)toWorld);
 
     force += Gravity;
 
@@ -135,7 +147,7 @@ struct Hair
     float3 random;  // 毛ごとに決まる乱数
 };
 
-// モデル空間に立体的な格子を置き、一番近い毛を探す。
+// 静止形状の空間に立体的な格子を置き、一番近い毛を探す。
 // UV を使わないので、どんなモデルでも密度がそろい、継ぎ目もできない。
 Hair FindHair(float3 p)
 {

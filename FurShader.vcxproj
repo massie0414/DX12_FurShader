@@ -54,12 +54,14 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="src\Animation.cpp" />
     <ClCompile Include="src\FurRenderer.cpp" />
     <ClCompile Include="src\GlbLoader.cpp" />
     <ClCompile Include="src\Main.cpp" />
     <ClCompile Include="src\Mesh.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\Animation.h" />
     <ClInclude Include="src\FurRenderer.h" />
     <ClInclude Include="src\GlbLoader.h" />
     <ClInclude Include="src\Mesh.h" />

@@ -19,6 +19,8 @@ namespace
     struct App
     {
         std::unique_ptr<FurRenderer> renderer;
+        Skeleton skeleton;
+        AnimationClip walkClip;
 
         // 調整できるパラメーター
         MeshType mesh = MeshType::Fox;
@@ -27,6 +29,7 @@ namespace
         int shellCount = 64;
         bool wind = true;
         bool autoRotate = true;
+        bool walking = true;
         float cameraDistance = 3.1f;
 
         // マウス操作
@@ -40,7 +43,45 @@ namespace
         XMFLOAT3 furVelocity{ 0, 0, 0 };
         XMFLOAT3 furAcceleration{ 0, 0, 0 };
         float time = 0.0f;
+
+        float walkTime = 0.0f;
+        float walkWeight = 0.0f; // 0 = 静止ポーズ, 1 = 歩行
     };
+
+    void LoadFox(App& app, const GlbModel& fox)
+    {
+        const auto clip = std::find_if(fox.animations.begin(), fox.animations.end(),
+                                       [](const AnimationClip& a) { return a.name == "Walk"; });
+        if (clip == fox.animations.end())
+            throw std::runtime_error("Fox.glb: Walk animation was not found");
+        if (fox.skeleton.jointNodes.size() > kMaxJoints)
+            throw std::runtime_error("Fox.glb: too many joints");
+        app.skeleton = fox.skeleton;
+        app.walkClip = *clip;
+    }
+
+    void UpdateWalk(App& app, float dt)
+    {
+        // 歩き始めと立ち止まりは、静止ポーズと混ぜてなめらかにつなぐ
+        const float target = app.walking ? 1.0f : 0.0f;
+        app.walkWeight += (target - app.walkWeight) * (1.0f - std::exp(-6.0f * dt));
+        app.walkTime = std::fmod(app.walkTime + dt, app.walkClip.duration);
+    }
+
+    void SetJoints(const App& app, FurConstants& c)
+    {
+        for (XMFLOAT4X4& joint : c.joints)
+            XMStoreFloat4x4(&joint, XMMatrixIdentity());
+        if (app.mesh != MeshType::Fox)
+            return;
+
+        // 骨の行列は元データの座標系なので、前後に変換を挟んでメッシュの座標系に直す
+        const XMMATRIX toMesh = FoxSourceToMesh();
+        const XMMATRIX toSource = XMMatrixInverse(nullptr, toMesh);
+        const auto matrices = ComputeSkinMatrices(app.skeleton, app.walkClip, app.walkTime, app.walkWeight);
+        for (size_t i = 0; i < matrices.size(); ++i)
+            XMStoreFloat4x4(&c.joints[i], toSource * XMLoadFloat4x4(&matrices[i]) * toMesh);
+    }
 
     void UpdateRotation(App& app, float dt)
     {
@@ -102,6 +143,7 @@ namespace
         c.windStrength = app.wind ? 0.35f : 0.0f;
         c.shellCount = uint32_t(app.shellCount);
         c.useTexture = isFox;
+        SetJoints(app, c);
         return c;
     }
 
@@ -112,6 +154,7 @@ namespace
         case VK_ESCAPE: DestroyWindow(window); break;
         case '1': app.mesh = MeshType::Fox; break;
         case '2': app.mesh = MeshType::Torus; break;
+        case 'A': app.walking = !app.walking; break;
         case 'W': app.wind = !app.wind; break;
         case VK_SPACE: app.autoRotate = !app.autoRotate; break;
         case VK_UP: app.furLength = std::min(app.furLength + 0.02f, 0.60f); break;
@@ -175,8 +218,9 @@ namespace
     void UpdateTitle(const App& app, HWND window, float fps)
     {
         wchar_t title[256];
-        swprintf_s(title, L"DX12 Fur Shader | %.0f fps | 長さ %.2f [↑↓] | 密度 %d [←→] | 層数 %d [PgUp/PgDn] | 風 %s [W]",
-                   fps, app.furLength, app.density, app.shellCount, app.wind ? L"ON" : L"OFF");
+        swprintf_s(title, L"DX12 Fur Shader | %.0f fps | 長さ %.2f [↑↓] | 密度 %d [←→] | 層数 %d [PgUp/PgDn] | 風 %s [W] | 歩行 %s [A]",
+                   fps, app.furLength, app.density, app.shellCount, app.wind ? L"ON" : L"OFF",
+                   app.walking ? L"ON" : L"OFF");
         SetWindowTextW(window, title);
     }
 
@@ -203,7 +247,11 @@ namespace
         XMStoreFloat4(&app.orientation, XMQuaternionRotationRollPitchYaw(0.0f, 0.3f, 0.0f));
         RECT client{};
         GetClientRect(window, &client);
-        app.renderer = std::make_unique<FurRenderer>(window, client.right, client.bottom, ExeDirectory());
+        const std::filesystem::path exeDirectory = ExeDirectory();
+        const GlbModel fox = LoadGlb(exeDirectory / L"assets" / L"Fox" / L"Fox.glb");
+        LoadFox(app, fox);
+        app.renderer = std::make_unique<FurRenderer>(window, client.right, client.bottom,
+                                                     exeDirectory / L"shaders" / L"Fur.hlsl", fox);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
 
         // 例外で抜けたとき、残ったウィンドウが破棄済みの app を参照しないようにする
@@ -249,6 +297,7 @@ namespace
             const float dt = std::clamp(elapsed, 0.0001f, 0.033f);
             app.time += dt;
             UpdateRotation(app, dt);
+            UpdateWalk(app, dt);
             app.renderer->Render(app.mesh, BuildConstants(app));
 
             titleTimer += elapsed;

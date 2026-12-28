@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <vector>
 
+constexpr uint32_t kMaxJoints = 32;
+
 // shaders/Fur.hlsl の cbuffer FurConstants と並びを一致させること
 struct FurConstants
 {
@@ -27,16 +29,16 @@ struct FurConstants
     uint32_t shellCount;
     uint32_t useTexture;
     float padding[2];
+    DirectX::XMFLOAT4X4 joints[kMaxJoints];
 };
-static_assert(sizeof(FurConstants) == 208);
+static_assert(sizeof(FurConstants) == 208 + 64 * kMaxJoints);
 
 enum class MeshType { Fox, Torus, Count };
 
 class FurRenderer
 {
 public:
-    // resourceDir: shaders と assets フォルダーがある場所
-    FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& resourceDir);
+    FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& shaderPath, const GlbModel& fox);
     ~FurRenderer();
 
     FurRenderer(const FurRenderer&) = delete;
@@ -79,7 +81,7 @@ private:
     void CreateFrameResources();
     void CreateSizeDependentResources();
     void CreatePipeline(const std::filesystem::path& shaderPath);
-    void LoadAssets(const std::filesystem::path& resourceDir);
+    void CreateAssets(const GlbModel& fox);
 
     // コピー命令をコマンドリストに積む。staging は GPU の処理が終わるまで保持すること
     using StagingBuffers = std::vector<ComPtr<ID3D12Resource>>;
