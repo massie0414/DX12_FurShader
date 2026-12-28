@@ -68,7 +68,7 @@
   </ItemGroup>
   <ItemGroup>
     <!-- シェーダーは実行時にコンパイルするので、exe の隣へコピーするだけ -->
-    <CopyFileToFolders Include="shaders\Fur.hlsl">
+    <CopyFileToFolders Include="shaders\Common.hlsli;shaders\Fur.hlsl;shaders\Ground.hlsl">
       <DestinationFolders>$(OutDir)shaders</DestinationFolders>
     </CopyFileToFolders>
     <CopyFileToFolders Include="assets\Fox\Fox.glb">

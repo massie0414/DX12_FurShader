@@ -51,12 +51,12 @@ namespace
                                               entryPoint, target, flags, 0, &code, &errors);
         if (FAILED(hr) && errors)
             throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
-        ThrowIfFailed(hr, "Loading shaders/Fur.hlsl");
+        ThrowIfFailed(hr, ("Loading " + path.filename().string()).c_str());
         return code;
     }
 }
 
-FurRenderer::FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& shaderPath,
+FurRenderer::FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& shaderDir,
                          const GlbModel& fox)
     : m_width(width), m_height(height)
 {
@@ -64,7 +64,7 @@ FurRenderer::FurRenderer(HWND window, uint32_t width, uint32_t height, const std
     CreateSwapChain(window);
     CreateFrameResources();
     CreateSizeDependentResources();
-    CreatePipeline(shaderPath);
+    CreatePipelines(shaderDir);
     CreateAssets(fox);
 }
 
@@ -210,7 +210,7 @@ void FurRenderer::CreateSizeDependentResources()
     m_device->CreateDepthStencilView(m_msaaDepth.Get(), nullptr, m_dsvHeap->GetCPUDescriptorHandleForHeapStart());
 }
 
-void FurRenderer::CreatePipeline(const std::filesystem::path& shaderPath)
+void FurRenderer::CreatePipelines(const std::filesystem::path& shaderDir)
 {
     // ルートシグネチャ: 定数バッファ (b0) とテクスチャ (t0)、固定のサンプラー (s0)
     D3D12_DESCRIPTOR_RANGE textureRange{};
@@ -246,8 +246,17 @@ void FurRenderer::CreatePipeline(const std::filesystem::path& shaderPath)
     ThrowIfFailed(m_device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                                 IID_PPV_ARGS(&m_rootSignature)), "CreateRootSignature");
 
-    const ComPtr<ID3DBlob> vs = CompileShader(shaderPath, "VSMain", "vs_5_1");
-    const ComPtr<ID3DBlob> ps = CompileShader(shaderPath, "PSMain", "ps_5_1");
+    const std::filesystem::path furPath = shaderDir / L"Fur.hlsl";
+    const std::filesystem::path groundPath = shaderDir / L"Ground.hlsl";
+    const ComPtr<ID3DBlob> furVS = CompileShader(furPath, "VSMain", "vs_5_1");
+    const ComPtr<ID3DBlob> furPS = CompileShader(furPath, "PSMain", "ps_5_1");
+    const ComPtr<ID3DBlob> shadowVS = CompileShader(furPath, "VSShadow", "vs_5_1");
+    const ComPtr<ID3DBlob> shadowPS = CompileShader(groundPath, "PSShadow", "ps_5_1");
+    const ComPtr<ID3DBlob> groundVS = CompileShader(groundPath, "VSMain", "vs_5_1");
+    const ComPtr<ID3DBlob> groundPS = CompileShader(groundPath, "PSMain", "ps_5_1");
+    const auto bytecode = [](const ComPtr<ID3DBlob>& blob) {
+        return D3D12_SHADER_BYTECODE{ blob->GetBufferPointer(), blob->GetBufferSize() };
+    };
 
     const D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -261,8 +270,8 @@ void FurRenderer::CreatePipeline(const std::filesystem::path& shaderPath)
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = m_rootSignature.Get();
-    desc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-    desc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    desc.VS = bytecode(furVS);
+    desc.PS = bytecode(furPS);
     desc.InputLayout = { inputLayout, static_cast<UINT>(std::size(inputLayout)) };
     desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 
@@ -284,7 +293,41 @@ void FurRenderer::CreatePipeline(const std::filesystem::path& shaderPath)
     desc.RTVFormats[0] = kColorFormat;
     desc.DSVFormat = kDepthFormat;
     desc.SampleDesc.Count = kSampleCount;
-    ThrowIfFailed(m_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&m_pipeline)), "CreateGraphicsPipelineState");
+    ThrowIfFailed(m_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&m_furPipeline)), "CreateGraphicsPipelineState(fur)");
+
+    // 影: 地面の色に掛け算する。ステンシルで、重なった部分が二重に暗くなるのを防ぐ
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC shadowDesc = desc;
+    shadowDesc.VS = bytecode(shadowVS);
+    shadowDesc.PS = bytecode(shadowPS);
+    shadowDesc.BlendState.AlphaToCoverageEnable = FALSE;
+    D3D12_RENDER_TARGET_BLEND_DESC& blend = shadowDesc.BlendState.RenderTarget[0];
+    blend.BlendEnable = TRUE;
+    blend.SrcBlend = D3D12_BLEND_DEST_COLOR;
+    blend.DestBlend = D3D12_BLEND_ZERO;
+    blend.BlendOp = D3D12_BLEND_OP_ADD;
+    blend.SrcBlendAlpha = D3D12_BLEND_ZERO;
+    blend.DestBlendAlpha = D3D12_BLEND_ONE;
+    blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    shadowDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    shadowDesc.DepthStencilState.DepthEnable = FALSE;
+    shadowDesc.DepthStencilState.StencilEnable = TRUE;
+    shadowDesc.DepthStencilState.StencilReadMask = 0xFF;
+    shadowDesc.DepthStencilState.StencilWriteMask = 0xFF;
+    shadowDesc.DepthStencilState.FrontFace = {
+        D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_INCR_SAT, D3D12_COMPARISON_FUNC_EQUAL
+    };
+    shadowDesc.DepthStencilState.BackFace = shadowDesc.DepthStencilState.FrontFace;
+    ThrowIfFailed(m_device->CreateGraphicsPipelineState(&shadowDesc, IID_PPV_ARGS(&m_shadowPipeline)),
+                  "CreateGraphicsPipelineState(shadow)");
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC groundDesc = desc;
+    groundDesc.VS = bytecode(groundVS);
+    groundDesc.PS = bytecode(groundPS);
+    groundDesc.InputLayout = {};
+    groundDesc.BlendState.AlphaToCoverageEnable = FALSE;
+    groundDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    ThrowIfFailed(m_device->CreateGraphicsPipelineState(&groundDesc, IID_PPV_ARGS(&m_groundPipeline)),
+                  "CreateGraphicsPipelineState(ground)");
 }
 
 void FurRenderer::CreateAssets(const GlbModel& fox)
@@ -445,13 +488,13 @@ void FurRenderer::Render(MeshType meshType, const FurConstants& constants)
     *frame.constants = constants;
 
     ThrowIfFailed(frame.allocator->Reset(), "Reset(allocator)");
-    ThrowIfFailed(m_commandList->Reset(frame.allocator.Get(), m_pipeline.Get()), "Reset(commandList)");
+    ThrowIfFailed(m_commandList->Reset(frame.allocator.Get(), nullptr), "Reset(commandList)");
 
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv = m_dsvHeap->GetCPUDescriptorHandleForHeapStart();
     m_commandList->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
     m_commandList->ClearRenderTargetView(rtv, kClearColor, 0, nullptr);
-    m_commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    m_commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
 
     const D3D12_VIEWPORT viewport = { 0.0f, 0.0f, float(m_width), float(m_height), 0.0f, 1.0f };
     const D3D12_RECT scissor = { 0, 0, LONG(m_width), LONG(m_height) };
@@ -464,10 +507,27 @@ void FurRenderer::Render(MeshType meshType, const FurConstants& constants)
     m_commandList->SetDescriptorHeaps(1, heaps);
     m_commandList->SetGraphicsRootDescriptorTable(1, m_srvHeap->GetGPUDescriptorHandleForHeapStart());
 
+    const bool hasGround = meshType == MeshType::Fox;
+    if (hasGround)
+    {
+        m_commandList->SetPipelineState(m_groundPipeline.Get());
+        m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        m_commandList->DrawInstanced(4, 1, 0, 0);
+    }
+
     const GpuMesh& mesh = m_meshes[size_t(meshType)];
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_commandList->IASetVertexBuffers(0, 1, &mesh.vertexView);
     m_commandList->IASetIndexBuffer(&mesh.indexView);
+
+    if (hasGround)
+    {
+        m_commandList->SetPipelineState(m_shadowPipeline.Get());
+        m_commandList->OMSetStencilRef(0);
+        m_commandList->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
+    }
+
+    m_commandList->SetPipelineState(m_furPipeline.Get());
 
     // シェル法の要: 1 回のドローコールで全層を描く (1 インスタンス = 1 層)
     m_commandList->DrawIndexedInstanced(mesh.indexCount, constants.shellCount, 0, 0, 0);

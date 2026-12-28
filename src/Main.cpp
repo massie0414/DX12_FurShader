@@ -38,7 +38,11 @@ namespace
         POINT lastMouse{};
         XMFLOAT2 dragDelta{}; // 前フレームからの移動量 (ピクセル)
 
-        // 物体の回転と、それに遅れて追従する毛の動き
+        // キツネを見るカメラの位置。キツネは回さず、カメラが周りを回る
+        float cameraYaw = 0.5f;
+        float cameraPitch = 0.3f;
+
+        // 物体 (トーラス) の回転と、それに遅れて追従する毛の動き
         XMFLOAT4 orientation{ 0, 0, 0, 1 };
         XMFLOAT3 angularVelocity{ 0, 0, 0 };
         XMFLOAT3 furVelocity{ 0, 0, 0 };
@@ -47,6 +51,7 @@ namespace
 
         float walkTime = 0.0f;
         float walkWeight = 0.0f; // 0 = 静止ポーズ, 1 = 歩行
+        float travelDistance = 0.0f;
 
         // 骨の行列 (メッシュの座標系) と、バネで遅れてそれを追いかける毛の行列
         std::vector<XMFLOAT4X4> joints;
@@ -71,6 +76,10 @@ namespace
         // 歩き始めと立ち止まりは、静止ポーズと混ぜてなめらかにつなぐ
         const float target = app.walking ? 1.0f : 0.0f;
         app.walkWeight += (target - app.walkWeight) * (1.0f - std::exp(-6.0f * dt));
+        // 接地している足が後ろへ動く速さの平均。これに合わせて進めば足が滑って見えない
+        constexpr float kWalkSpeed = 1.9f;
+        app.travelDistance += kWalkSpeed * app.walkWeight * dt;
+
         app.walkTime = std::fmod(app.walkTime + dt, app.walkClip.duration);
 
         // 骨の行列は元データの座標系なので、前後に変換を挟んでメッシュの座標系に直す
@@ -137,8 +146,15 @@ namespace
         velocity = XMVectorLerp(velocity, target, 1.0f - std::exp(-response * dt));
         XMStoreFloat3(&app.angularVelocity, velocity);
 
+        // キツネの場合は、物体を回す代わりにカメラを逆向きに回す
+        if (app.mesh == MeshType::Fox)
+        {
+            app.cameraYaw = std::fmod(app.cameraYaw + app.angularVelocity.y * dt, XM_2PI);
+            app.cameraPitch = std::clamp(app.cameraPitch - app.angularVelocity.x * dt, 0.03f, 1.4f); // 地面に潜らない範囲
+        }
+
         const float speed = XMVectorGetX(XMVector3Length(velocity));
-        if (speed > 1e-4f)
+        if (speed > 1e-4f && app.mesh != MeshType::Fox)
         {
             const XMVECTOR delta = XMQuaternionRotationAxis(velocity, speed * dt);
             const XMVECTOR orientation = XMQuaternionMultiply(XMLoadFloat4(&app.orientation), delta);
@@ -162,13 +178,15 @@ namespace
 
         // トーラスは大きいので少し離れ、穴が見えるように高い位置から見下ろす
         const float cameraDistance = app.cameraDistance * (isFox ? 1.0f : 1.4f);
-        const float cameraHeight = isFox ? 0.3f : 0.7f;
-        const XMVECTOR cameraPos = XMVector3Normalize(XMVectorSet(0.0f, cameraHeight, -1.0f, 0.0f)) * cameraDistance;
+        const float yaw = isFox ? app.cameraYaw : 0.0f;
+        const float pitch = isFox ? app.cameraPitch : 0.6f;
+        const XMVECTOR cameraPos = XMVectorSet(std::sin(yaw) * std::cos(pitch), std::sin(pitch),
+                                               -std::cos(yaw) * std::cos(pitch), 0.0f) * cameraDistance;
         const XMMATRIX view = XMMatrixLookAtLH(cameraPos, XMVectorZero(), XMVectorSet(0, 1, 0, 0));
         const XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(45.0f), app.renderer->AspectRatio(), 0.1f, 50.0f);
 
         FurConstants c{};
-        XMStoreFloat4x4(&c.world, XMMatrixRotationQuaternion(XMLoadFloat4(&app.orientation)));
+        XMStoreFloat4x4(&c.world, isFox ? XMMatrixIdentity() : XMMatrixRotationQuaternion(XMLoadFloat4(&app.orientation)));
         XMStoreFloat4x4(&c.viewProj, view * proj);
         XMStoreFloat3(&c.cameraPos, cameraPos);
         c.time = app.time;
@@ -176,7 +194,9 @@ namespace
         c.furLength = app.furLength;
         c.gravity = { 0.0f, -0.35f, 0.0f };
         c.density = float(app.density) * (isFox ? 2.0f : 1.0f); // 細い体に合わせて毛も細かくする
-        c.angularVelocity = app.furVelocity;
+        c.angularVelocity = isFox ? XMFLOAT3{ 0, 0, 0 } : app.furVelocity;
+        c.groundHeight = FoxGroundHeight();
+        c.travelDistance = app.travelDistance;
         c.windStrength = app.wind ? 0.35f : 0.0f;
         c.shellCount = uint32_t(app.shellCount);
         c.useTexture = isFox;
@@ -288,7 +308,7 @@ namespace
         const GlbModel fox = LoadGlb(exeDirectory / L"assets" / L"Fox" / L"Fox.glb");
         LoadFox(app, fox);
         app.renderer = std::make_unique<FurRenderer>(window, client.right, client.bottom,
-                                                     exeDirectory / L"shaders" / L"Fur.hlsl", fox);
+                                                     exeDirectory / L"shaders", fox);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
 
         // 例外で抜けたとき、残ったウィンドウが破棄済みの app を参照しないようにする

@@ -30,4 +30,7 @@ MeshData CreateFox(const GlbModel& model);
 // 元データの座標を CreateFox が作るメッシュの座標へ変換する行列
 DirectX::XMMATRIX FoxSourceToMesh();
 
+// 足元の高さ (メッシュの座標)
+float FoxGroundHeight();
+
 MeshData CreateTorus(float majorRadius, float minorRadius, uint32_t majorSegments, uint32_t minorSegments);

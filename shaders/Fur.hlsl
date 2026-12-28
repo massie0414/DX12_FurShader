@@ -4,30 +4,7 @@
 // 各層で「毛の断面」だけを残してほかを捨てることで、毛が生えているように見せる。
 // 層はインスタンシングで描くので、SV_InstanceID がそのまま層番号になる。
 
-static const uint MaxJoints = 32;
-
-// C++ 側の FurConstants (FurRenderer.h) と並びを一致させること
-cbuffer FurConstants : register(b0)
-{
-    float4x4 World;
-    float4x4 ViewProj;
-    float3 CameraPos;
-    float Time;
-    float3 LightDir;        // 表面から光源へ向かう方向 (正規化済み)
-    float FurLength;
-    float3 Gravity;
-    float Density;          // 長さ 1.0 あたりの毛の本数
-    float3 AngularVelocity; // 遅れて追従する角速度。毛のなびきに使う
-    float WindStrength;
-    uint ShellCount;
-    uint UseTexture;        // 0 なら模様を計算で作る
-    float2 Padding;
-    float4x4 Joints[MaxJoints]; // 静止形状から現在の姿勢へ動かす行列
-    float4x4 JointLags[MaxJoints]; // 毛が追いかけている姿勢と、現在の姿勢の差
-};
-
-Texture2D<float4> BaseColorTexture : register(t0);
-SamplerState LinearSampler : register(s0);
+#include "Common.hlsli"
 
 struct VSInput
 {
@@ -53,37 +30,6 @@ struct PSInput
     float furLength : TEXCOORD3;
 };
 
-// ---------------------------------------------------------------- ノイズ
-
-// PCG3D ハッシュ: 整数座標から 0..1 の乱数を 3 つ作る
-float3 Hash3(uint3 v)
-{
-    v = v * 1664525u + 1013904223u;
-    v.x += v.y * v.z;
-    v.y += v.z * v.x;
-    v.z += v.x * v.y;
-    v ^= v >> 16u;
-    v.x += v.y * v.z;
-    v.y += v.z * v.x;
-    v.z += v.x * v.y;
-    return float3(v & 0xffffu) / 65535.0;
-}
-
-// なめらかな 3D バリューノイズ (3 成分)
-float3 Noise3(float3 p)
-{
-    p += 64.0; // 負の座標を避ける
-    uint3 i = uint3(floor(p));
-    float3 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-
-    float3 x00 = lerp(Hash3(i + uint3(0, 0, 0)), Hash3(i + uint3(1, 0, 0)), f.x);
-    float3 x10 = lerp(Hash3(i + uint3(0, 1, 0)), Hash3(i + uint3(1, 1, 0)), f.x);
-    float3 x01 = lerp(Hash3(i + uint3(0, 0, 1)), Hash3(i + uint3(1, 0, 1)), f.x);
-    float3 x11 = lerp(Hash3(i + uint3(0, 1, 1)), Hash3(i + uint3(1, 1, 1)), f.x);
-    return lerp(lerp(x00, x10, f.y), lerp(x01, x11, f.y), f.z);
-}
-
 // ---------------------------------------------------------------- 頂点シェーダー
 
 float4x4 BlendJoints(float4x4 matrices[MaxJoints], uint4 joints, float4 weights)
@@ -94,10 +40,9 @@ float4x4 BlendJoints(float4x4 matrices[MaxJoints], uint4 joints, float4 weights)
          + matrices[joints.w] * weights.w;
 }
 
-PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
+// 高さ h (0 = 根元, 1 = 毛先) の層の頂点を計算する
+PSInput TransformShell(VSInput input, float h)
 {
-    float h = shell / float(ShellCount - 1);
-
     // スキニング: 骨の動きと物体の回転を 1 つの行列にまとめる
     float4x4 toWorld = mul(BlendJoints(Joints, input.joints, input.weights), World);
 
@@ -146,6 +91,19 @@ PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
     output.noise.y = Noise3(input.position * 2.6 + 31.0).y;
     output.height = h;
     return output;
+}
+
+PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
+{
+    return TransformShell(input, shell / float(ShellCount - 1));
+}
+
+// 影: 毛の厚みの半分くらいまで膨らませた形を、光の向きに沿って地面へ押しつぶす
+float4 VSShadow(VSInput input) : SV_POSITION
+{
+    float3 position = TransformShell(input, 0.5).worldPos;
+    position -= LightDir * ((position.y - GroundHeight) / LightDir.y);
+    return mul(float4(position, 1.0), ViewProj);
 }
 
 // ---------------------------------------------------------------- ピクセルシェーダー

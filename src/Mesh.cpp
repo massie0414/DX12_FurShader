@@ -279,6 +279,11 @@ XMMATRIX FoxSourceToMesh()
          * XMMatrixScaling(kFoxScale, kFoxScale, kFoxScale);
 }
 
+float FoxGroundHeight()
+{
+    return -kFoxCenter.y * kFoxScale; // 元データでは足元が Y = 0
+}
+
 MeshData CreateTorus(float majorRadius, float minorRadius, uint32_t majorSegments, uint32_t minorSegments)
 {
     MeshData mesh;

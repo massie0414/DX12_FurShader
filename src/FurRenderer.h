@@ -28,7 +28,8 @@ struct FurConstants
     float windStrength;
     uint32_t shellCount;
     uint32_t useTexture;
-    float padding[2];
+    float groundHeight;
+    float travelDistance;
     DirectX::XMFLOAT4X4 joints[kMaxJoints];
     DirectX::XMFLOAT4X4 jointLags[kMaxJoints];
 };
@@ -39,7 +40,7 @@ enum class MeshType { Fox, Torus, Count };
 class FurRenderer
 {
 public:
-    FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& shaderPath, const GlbModel& fox);
+    FurRenderer(HWND window, uint32_t width, uint32_t height, const std::filesystem::path& shaderDir, const GlbModel& fox);
     ~FurRenderer();
 
     FurRenderer(const FurRenderer&) = delete;
@@ -57,7 +58,7 @@ private:
     static constexpr uint32_t kFrameCount = 2;
     static constexpr uint32_t kSampleCount = 4;
     static constexpr DXGI_FORMAT kColorFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-    static constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
+    static constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 
     struct Frame
     {
@@ -81,7 +82,7 @@ private:
     void CreateSwapChain(HWND window);
     void CreateFrameResources();
     void CreateSizeDependentResources();
-    void CreatePipeline(const std::filesystem::path& shaderPath);
+    void CreatePipelines(const std::filesystem::path& shaderDir);
     void CreateAssets(const GlbModel& fox);
 
     // コピー命令をコマンドリストに積む。staging は GPU の処理が終わるまで保持すること
@@ -115,7 +116,9 @@ private:
     ComPtr<ID3D12Resource> m_msaaDepth;
 
     ComPtr<ID3D12RootSignature> m_rootSignature;
-    ComPtr<ID3D12PipelineState> m_pipeline;
+    ComPtr<ID3D12PipelineState> m_furPipeline;
+    ComPtr<ID3D12PipelineState> m_groundPipeline;
+    ComPtr<ID3D12PipelineState> m_shadowPipeline;
 
     std::array<GpuMesh, size_t(MeshType::Count)> m_meshes;
     ComPtr<ID3D12DescriptorHeap> m_srvHeap;
