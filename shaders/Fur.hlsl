@@ -23,6 +23,7 @@ cbuffer FurConstants : register(b0)
     uint UseTexture;        // 0 なら模様を計算で作る
     float2 Padding;
     float4x4 Joints[MaxJoints]; // 静止形状から現在の姿勢へ動かす行列
+    float4x4 JointLags[MaxJoints]; // 毛が追いかけている姿勢と、現在の姿勢の差
 };
 
 Texture2D<float4> BaseColorTexture : register(t0);
@@ -85,16 +86,20 @@ float3 Noise3(float3 p)
 
 // ---------------------------------------------------------------- 頂点シェーダー
 
+float4x4 BlendJoints(float4x4 matrices[MaxJoints], uint4 joints, float4 weights)
+{
+    return matrices[joints.x] * weights.x
+         + matrices[joints.y] * weights.y
+         + matrices[joints.z] * weights.z
+         + matrices[joints.w] * weights.w;
+}
+
 PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
 {
     float h = shell / float(ShellCount - 1);
 
     // スキニング: 骨の動きと物体の回転を 1 つの行列にまとめる
-    float4x4 skin = Joints[input.joints.x] * input.weights.x
-                  + Joints[input.joints.y] * input.weights.y
-                  + Joints[input.joints.z] * input.weights.z
-                  + Joints[input.joints.w] * input.weights.w;
-    float4x4 toWorld = mul(skin, World);
+    float4x4 toWorld = mul(BlendJoints(Joints, input.joints, input.weights), World);
 
     float3 basePos = mul(float4(input.position, 1.0), toWorld).xyz;
     float3 normal = normalize(mul(input.normal, (float3x3)toWorld));
@@ -114,6 +119,10 @@ PSInput VSMain(VSInput input, uint shell : SV_InstanceID)
 
     // 慣性: 表面が動く向きと逆に毛が流れる
     force -= cross(AngularVelocity, basePos) * 0.22;
+
+    // 脚やしっぽの振り: 遅れて追いかけている位置の方へ毛がなびく
+    float3 lag = mul(float4(input.position, 1.0), BlendJoints(JointLags, input.joints, input.weights)).xyz;
+    force += mul(lag, (float3x3)World) * 7.0;
 
     // 毛が表面の内側へ折れ込まないよう、押し込む向きの力を制限する。
     // 表面に沿う向きの力は、寝かせすぎない程度まで許す

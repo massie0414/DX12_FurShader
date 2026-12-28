@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 using namespace DirectX;
 
@@ -46,6 +47,11 @@ namespace
 
         float walkTime = 0.0f;
         float walkWeight = 0.0f; // 0 = 静止ポーズ, 1 = 歩行
+
+        // 骨の行列 (メッシュの座標系) と、バネで遅れてそれを追いかける毛の行列
+        std::vector<XMFLOAT4X4> joints;
+        std::vector<XMFLOAT4X4> furJoints;
+        std::vector<XMFLOAT4X4> furJointVelocities;
     };
 
     void LoadFox(App& app, const GlbModel& fox)
@@ -66,21 +72,52 @@ namespace
         const float target = app.walking ? 1.0f : 0.0f;
         app.walkWeight += (target - app.walkWeight) * (1.0f - std::exp(-6.0f * dt));
         app.walkTime = std::fmod(app.walkTime + dt, app.walkClip.duration);
-    }
-
-    void SetJoints(const App& app, FurConstants& c)
-    {
-        for (XMFLOAT4X4& joint : c.joints)
-            XMStoreFloat4x4(&joint, XMMatrixIdentity());
-        if (app.mesh != MeshType::Fox)
-            return;
 
         // 骨の行列は元データの座標系なので、前後に変換を挟んでメッシュの座標系に直す
         const XMMATRIX toMesh = FoxSourceToMesh();
         const XMMATRIX toSource = XMMatrixInverse(nullptr, toMesh);
-        const auto matrices = ComputeSkinMatrices(app.skeleton, app.walkClip, app.walkTime, app.walkWeight);
-        for (size_t i = 0; i < matrices.size(); ++i)
-            XMStoreFloat4x4(&c.joints[i], toSource * XMLoadFloat4x4(&matrices[i]) * toMesh);
+        app.joints = ComputeSkinMatrices(app.skeleton, app.walkClip, app.walkTime, app.walkWeight);
+        for (XMFLOAT4X4& joint : app.joints)
+            XMStoreFloat4x4(&joint, toSource * XMLoadFloat4x4(&joint) * toMesh);
+    }
+
+    void UpdateFurJoints(App& app, float dt)
+    {
+        if (app.furJoints.empty())
+        {
+            app.furJoints = app.joints;
+            app.furJointVelocities.resize(app.joints.size()); // ゼロ初期化
+        }
+
+        // 行列の要素ごとにバネで追わせる。得られる行列は純粋な回転ではなくなるが、
+        // 現在の姿勢との位置の差を求めるだけなので問題ない
+        constexpr float kStiffness = 250.0f;
+        constexpr float kDamping = 14.0f;
+        for (size_t i = 0; i < app.joints.size(); ++i)
+        {
+            const XMMATRIX target = XMLoadFloat4x4(&app.joints[i]);
+            XMMATRIX position = XMLoadFloat4x4(&app.furJoints[i]);
+            XMMATRIX velocity = XMLoadFloat4x4(&app.furJointVelocities[i]);
+            velocity += ((target - position) * kStiffness - velocity * kDamping) * dt;
+            position += velocity * dt;
+            XMStoreFloat4x4(&app.furJoints[i], position);
+            XMStoreFloat4x4(&app.furJointVelocities[i], velocity);
+        }
+    }
+
+    void SetJoints(const App& app, FurConstants& c)
+    {
+        // 骨のないトーラスは、動かない骨 1 本に付いているものとして扱う
+        if (app.mesh != MeshType::Fox)
+        {
+            XMStoreFloat4x4(&c.joints[0], XMMatrixIdentity());
+            return;
+        }
+        for (size_t i = 0; i < app.joints.size(); ++i)
+        {
+            c.joints[i] = app.joints[i];
+            XMStoreFloat4x4(&c.jointLags[i], XMLoadFloat4x4(&app.furJoints[i]) - XMLoadFloat4x4(&app.joints[i]));
+        }
     }
 
     void UpdateRotation(App& app, float dt)
@@ -298,6 +335,7 @@ namespace
             app.time += dt;
             UpdateRotation(app, dt);
             UpdateWalk(app, dt);
+            UpdateFurJoints(app, dt);
             app.renderer->Render(app.mesh, BuildConstants(app));
 
             titleTimer += elapsed;

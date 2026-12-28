@@ -30,8 +30,9 @@ struct FurConstants
     uint32_t useTexture;
     float padding[2];
     DirectX::XMFLOAT4X4 joints[kMaxJoints];
+    DirectX::XMFLOAT4X4 jointLags[kMaxJoints];
 };
-static_assert(sizeof(FurConstants) == 208 + 64 * kMaxJoints);
+static_assert(sizeof(FurConstants) == 208 + 2 * 64 * kMaxJoints);
 
 enum class MeshType { Fox, Torus, Count };
 
